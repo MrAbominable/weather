@@ -1,0 +1,1090 @@
+#!/usr/bin/env python3
+"""Detailed weather in the terminal.
+
+    weather                 forecast for Siauliai, Lithuania
+    weather Vilnius         forecast for a city
+    weather New York
+    weather --imperial London
+    weather 55.93,23.32
+
+With no city, the forecast is for Siauliai. Forecasts come from Open-Meteo
+and are cached for 10 minutes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from shutil import get_terminal_size
+
+CACHE_DIR = Path.home() / ".cache" / "weather"
+CACHE_TTL = 10 * 60
+USER_AGENT = "weather-cli/1.0 (personal terminal forecast)"
+DEFAULT_PLACE = {
+    "label": "Siauliai, Lithuania",
+    "latitude": 55.9333,
+    "longitude": 23.3167,
+}
+
+# day icon, night icon, full name, short name
+WMO = {
+    0: ("☀️", "🌙", "Clear", "Clear"),
+    1: ("🌤️", "🌙", "Mainly clear", "Mainly clear"),
+    2: ("⛅", "☁️", "Partly cloudy", "Partly cloudy"),
+    3: ("☁️", "☁️", "Overcast", "Overcast"),
+    45: ("🌫️", "🌫️", "Fog", "Fog"),
+    48: ("🌫️", "🌫️", "Rime fog", "Rime fog"),
+    51: ("🌦️", "🌦️", "Light drizzle", "Drizzle"),
+    53: ("🌦️", "🌦️", "Drizzle", "Drizzle"),
+    55: ("🌧️", "🌧️", "Heavy drizzle", "Heavy drizzle"),
+    56: ("🌧️", "🌧️", "Freezing drizzle", "Freezing drizzle"),
+    57: ("🌧️", "🌧️", "Heavy freezing drizzle", "Freezing drizzle"),
+    61: ("🌦️", "🌧️", "Light rain", "Light rain"),
+    63: ("🌧️", "🌧️", "Rain", "Rain"),
+    65: ("🌧️", "🌧️", "Heavy rain", "Heavy rain"),
+    66: ("🌧️", "🌧️", "Freezing rain", "Freezing rain"),
+    67: ("🌧️", "🌧️", "Heavy freezing rain", "Freezing rain"),
+    71: ("🌨️", "🌨️", "Light snow", "Light snow"),
+    73: ("🌨️", "🌨️", "Snow", "Snow"),
+    75: ("❄️", "❄️", "Heavy snow", "Heavy snow"),
+    77: ("🌨️", "🌨️", "Snow grains", "Snow grains"),
+    80: ("🌦️", "🌦️", "Light showers", "Showers"),
+    81: ("🌧️", "🌧️", "Showers", "Showers"),
+    82: ("🌧️", "🌧️", "Heavy showers", "Heavy showers"),
+    85: ("🌨️", "🌨️", "Snow showers", "Snow showers"),
+    86: ("❄️", "❄️", "Heavy snow showers", "Snow showers"),
+    95: ("⛈️", "⛈️", "Thunderstorm", "Thunderstorm"),
+    96: ("⛈️", "⛈️", "Thunderstorm with hail", "T-storm, hail"),
+    99: ("⛈️", "⛈️", "Thunderstorm with heavy hail", "T-storm, hail"),
+}
+
+WIND_DIRS = [
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+]
+
+_ANSI = re.compile(r"\033\[[0-9;]*m")
+_COORD = re.compile(
+    r"^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$"
+)
+
+
+class Theme:
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def __call__(self, code: str | None, text: str) -> str:
+        if not self.enabled or not code or text == "":
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def dim(self, text: str) -> str:
+        return self("2", text)
+
+    def bold(self, text: str) -> str:
+        return self("1", text)
+
+
+def char_width(ch: str) -> int:
+    code = ord(ch)
+    if unicodedata.combining(ch) or code in (0xFE0E, 0xFE0F):
+        return 0
+    if code < 0x1100 or 0x2000 <= code <= 0x206F or 0x2500 <= code <= 0x259F:
+        return 1
+    return 2
+
+
+def disp_width(text: str) -> int:
+    return sum(char_width(ch) for ch in _ANSI.sub("", text))
+
+
+def truncate(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    out = []
+    used = 0
+    for ch in text:
+        need = char_width(ch)
+        if used + need > width:
+            break
+        out.append(ch)
+        used += need
+    return "".join(out)
+
+
+def clip(text: str, width: int) -> str:
+    if disp_width(text) <= width:
+        return text
+    if width <= 1:
+        return truncate(text, width)
+    return truncate(text, width - 1) + "…"
+
+
+def pad(text: str, width: int, align: str = "left") -> str:
+    if disp_width(text) > width:
+        text = truncate(text, width)
+    gap = width - disp_width(text)
+    if align == "right":
+        return " " * gap + text
+    if align == "center":
+        left = gap // 2
+        return " " * left + text + " " * (gap - left)
+    return text + " " * gap
+
+
+def columns(cells: list[tuple[str, int | None, str, str | None]], theme: Theme, gap: int = 2) -> str:
+    parts: list[str] = []
+    for index, (text, width, align, code) in enumerate(cells):
+        raw = "" if text is None else str(text)
+        if width is None:
+            shown = raw
+        else:
+            shown = pad(raw, width, align)
+            shown = theme(code, shown) if code else shown
+        parts.append(shown)
+        if index != len(cells) - 1:
+            parts.append(" " * gap)
+    return "".join(parts)
+
+
+def clean(value: object) -> str:
+    text = "" if value is None else str(value)
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cc").strip()
+
+
+def die(message: str) -> None:
+    print(f"weather: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def color_enabled() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    return sys.stdout.isatty()
+
+
+def term_width() -> int:
+    if not sys.stdout.isatty():
+        return 80
+    return max(40, min(get_terminal_size((80, 24)).columns, 100))
+
+
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+
+
+def get_json(url: str, timeout: float = 12) -> dict:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise ConnectionError(f"HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        raise ConnectionError(str(reason)) from exc
+    except (TimeoutError, json.JSONDecodeError) as exc:
+        raise ConnectionError(str(exc) or "timed out") from exc
+
+
+def read_cache(path: Path) -> tuple[dict | None, float | None]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        fetched = float(data["fetched"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    return data, time.time() - fetched
+
+
+def write_cache(path: Path, body: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"fetched": time.time(), **body}
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        return
+
+
+def cached_json(key: str, url: str, use_cache: bool, timeout: float = 12) -> tuple[dict, float, bool]:
+    path = CACHE_DIR / f"{key}.json"
+    if use_cache:
+        data, age = read_cache(path)
+        if data and age is not None and age < CACHE_TTL and "payload" in data:
+            return data["payload"], age, False
+    try:
+        payload = get_json(url, timeout=timeout)
+    except ConnectionError:
+        data, age = read_cache(path)
+        if data and age is not None and "payload" in data:
+            return data["payload"], age, True
+        raise
+    write_cache(path, {"payload": payload})
+    return payload, 0, False
+
+
+def slug(text: str) -> str:
+    safe = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return (safe or "x")[:80]
+
+
+def describe(code: object, is_day: object, short: bool = False) -> tuple[str, str]:
+    try:
+        number = int(code)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        number = -1
+    day, night, full, brief = WMO.get(number, ("•", "•", "Unknown", "Unknown"))
+    icon = night if is_day == 0 and night else day
+    return (brief if short else full), icon
+
+
+def wind_dir(degrees: object) -> str:
+    try:
+        value = float(degrees)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return ""
+    return WIND_DIRS[int((value % 360) / 22.5 + 0.5) % 16]
+
+
+def nice_speed_unit(unit: str) -> str:
+    return {"mp/h": "mph", "km/h": "km/h", "m/s": "m/s", "kn": "kn"}.get(unit, unit or "")
+
+
+def temp_code(value: object, unit: str) -> str | None:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    celsius = (number - 32) * 5 / 9 if unit == "°F" else number
+    if celsius <= 0:
+        return "38;5;81"
+    if celsius <= 10:
+        return "38;5;75"
+    if celsius <= 18:
+        return "38;5;114"
+    if celsius <= 26:
+        return "38;5;221"
+    return "38;5;203"
+
+
+def pop_code(value: object) -> str | None:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "2"
+    if number < 20:
+        return "2"
+    if number < 50:
+        return "38;5;117"
+    if number < 75:
+        return "38;5;75"
+    return "38;5;69"
+
+
+def uv_code(value: object) -> str | None:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if number < 3:
+        return None
+    if number < 6:
+        return "38;5;221"
+    if number < 8:
+        return "38;5;208"
+    return "38;5;203"
+
+
+def fmt_temp(value: object, unit: str, precise: bool = False) -> str:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    if precise and abs(number - round(number)) >= 0.05:
+        body = f"{number:.1f}"
+    else:
+        body = f"{round(number):.0f}"
+    if unit.startswith("°"):
+        return body + (unit if precise else "°")
+    return body + "°"
+
+
+def fmt_amount(value: object, unit: str) -> str:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    if unit == "mm":
+        return f"{number:.0f} mm" if number >= 10 else f"{number:.1f} mm"
+    if unit == "inch":
+        return f"{number:.2f} in"
+    text = f"{number:.1f}"
+    return f"{text} {unit}".strip()
+
+
+def fmt_snow(cm: object, metric: bool) -> str | None:
+    try:
+        number = float(cm)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if number < 0.05:
+        return None
+    if metric:
+        return f"{number:.0f} cm" if number >= 10 else f"{number:.1f} cm"
+    inches = number / 2.54
+    return f"{inches:.0f} in" if inches >= 10 else f"{inches:.1f} in"
+
+
+def fmt_speed(value: object, unit: str, direction: object = None, aligned: bool = False) -> str:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    label = nice_speed_unit(unit)
+    if label == "m/s":
+        number_s = f"{number:4.1f}" if aligned else f"{number:.1f}"
+    else:
+        number_s = f"{round(number):3d}" if aligned else str(round(number))
+    text = f"{number_s} {label}".rstrip()
+    point = wind_dir(direction)
+    if point:
+        text = f"{text} {point}"
+    return text
+
+
+def fmt_pressure(hpa: object, metric: bool) -> str:
+    try:
+        number = float(hpa)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    if metric:
+        return f"{round(number)} hPa"
+    return f"{number * 0.029529983071445:.2f} inHg"
+
+
+def fmt_visibility(meters: object, metric: bool) -> str:
+    try:
+        number = float(meters)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    if metric:
+        if number >= 1000:
+            return f"{number / 1000:.1f} km"
+        return f"{round(number)} m"
+    miles = number / 1609.344
+    if miles >= 0.1:
+        return f"{miles:.1f} mi"
+    return f"{round(number * 3.28084)} ft"
+
+
+def fmt_percent(value: object) -> str:
+    try:
+        return f"{round(float(value))}%"  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+
+
+def fmt_uv(value: object) -> str:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    if number < 0:
+        number = 0
+    word = "Extreme"
+    for limit, name in ((3, "Low"), (6, "Moderate"), (8, "High"), (11, "Very high")):
+        if number < limit:
+            word = name
+            break
+    return f"{number:.1f} {word}"
+
+
+def fmt_elevation(meters: object, metric: bool) -> str | None:
+    try:
+        number = float(meters)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if metric:
+        return f"{round(number)} m"
+    return f"{round(number * 3.28084)} ft"
+
+
+def clock(value: object) -> str:
+    text = clean(value)
+    return text[11:16] if len(text) >= 16 else "—"
+
+
+def day_label(date_str: str, today: str) -> str:
+    if date_str == today:
+        return "Today"
+    try:
+        current = datetime.strptime(today, "%Y-%m-%d")
+        target = datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return date_str
+    if (target - current).days == 1:
+        return "Tomorrow"
+    return f"{target.strftime('%a')} {target.day}"
+
+
+def fmt_age(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes == 1:
+        return "1 min ago"
+    if minutes < 60:
+        return f"{minutes} min ago"
+    hours = minutes // 60
+    if hours == 1:
+        return "1 hour ago"
+    if hours < 48:
+        return f"{hours} hours ago"
+    days = hours // 24
+    return f"{days} days ago"
+
+
+def at(series: list | None, index: int):
+    if not series or index < 0 or index >= len(series):
+        return None
+    return series[index]
+
+
+def hour_index(times: list[str], current: str) -> int:
+    stamp = current[:13]
+    for index, value in enumerate(times):
+        if str(value)[:13] == stamp:
+            return index
+    for index, value in enumerate(times):
+        if str(value) >= current:
+            return index
+    return max(0, len(times) - 1)
+
+
+def place_from_geo(result: dict, disambiguate: bool = False) -> dict:
+    name = clean(result.get("name")) or "Unknown"
+    admin = clean(result.get("admin1"))
+    country = clean(result.get("country"))
+    bits = [name]
+    if disambiguate and admin and admin.lower() not in name.lower():
+        bits.append(admin)
+    if country and country.lower() not in name.lower():
+        bits.append(country)
+    return {
+        "label": ", ".join(bits),
+        "latitude": float(result["latitude"]),
+        "longitude": float(result["longitude"]),
+    }
+
+
+def search_place(query: str, use_cache: bool) -> tuple[dict, list[str]]:
+    url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode(
+        {"name": query, "count": 5, "language": "en", "format": "json"}
+    )
+    try:
+        payload, _age, _offline = cached_json("geo-" + slug(query), url, use_cache, timeout=8)
+    except ConnectionError as exc:
+        die(f"Couldn't look up \"{query}\" ({exc}).")
+    results = payload.get("results") or []
+    if not results:
+        try:
+            (CACHE_DIR / f"geo-{slug(query)}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        die(f"No place found for \"{query}\". Try a city, for example: weather Vilnius")
+    same_name = [
+        item for item in results[1:]
+        if clean(item.get("name")).lower() == clean(results[0].get("name")).lower()
+    ]
+    place = place_from_geo(results[0], disambiguate=bool(same_name))
+    alternatives = [place_from_geo(item, disambiguate=True)["label"] for item in same_name[:3]]
+    return place, alternatives
+
+
+def reverse_place(latitude: float, longitude: float) -> dict | None:
+    url = "https://geocoding-api.open-meteo.com/v1/reverse?" + urllib.parse.urlencode(
+        {
+            "latitude": f"{latitude:.4f}",
+            "longitude": f"{longitude:.4f}",
+            "language": "en",
+            "format": "json",
+        }
+    )
+    try:
+        payload = get_json(url, timeout=6)
+    except ConnectionError:
+        return None
+    results = payload.get("results") or []
+    if not results:
+        return None
+    found = place_from_geo(results[0])
+    found["latitude"] = latitude
+    found["longitude"] = longitude
+    return found
+
+
+def parse_coordinates(query: str) -> tuple[float, float] | None:
+    match = _COORD.match(query)
+    if not match:
+        return None
+    latitude = float(match.group(1))
+    longitude = float(match.group(2))
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        die("Latitude must be between -90 and 90, and longitude between -180 and 180.")
+    return latitude, longitude
+
+
+def resolve_place(query: str, use_cache: bool) -> tuple[dict, list[str]]:
+    if not query:
+        return dict(DEFAULT_PLACE), []
+    coordinates = parse_coordinates(query)
+    if coordinates:
+        latitude, longitude = coordinates
+        pretty = reverse_place(latitude, longitude)
+        if pretty:
+            return pretty, []
+        return {
+            "label": f"{latitude:.2f}, {longitude:.2f}",
+            "latitude": latitude,
+            "longitude": longitude,
+        }, []
+    return search_place(query, use_cache)
+
+
+def forecast_url(latitude: float, longitude: float, metric: bool) -> str:
+    current = [
+        "temperature_2m", "relative_humidity_2m", "apparent_temperature", "is_day",
+        "precipitation", "rain", "snowfall", "weather_code", "cloud_cover",
+        "pressure_msl", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m",
+        "visibility",
+    ]
+    hourly = [
+        "temperature_2m", "apparent_temperature", "precipitation_probability",
+        "precipitation", "weather_code", "wind_speed_10m", "wind_direction_10m",
+        "uv_index", "is_day",
+    ]
+    daily = [
+        "weather_code", "temperature_2m_max", "temperature_2m_min", "sunrise",
+        "sunset", "uv_index_max", "precipitation_sum", "precipitation_probability_max",
+        "wind_speed_10m_max", "wind_direction_10m_dominant", "snowfall_sum",
+    ]
+    params = {
+        "latitude": f"{latitude:.4f}",
+        "longitude": f"{longitude:.4f}",
+        "timezone": "auto",
+        "forecast_days": "7",
+        "temperature_unit": "celsius" if metric else "fahrenheit",
+        "wind_speed_unit": "ms" if metric else "mph",
+        "precipitation_unit": "mm" if metric else "inch",
+        "current": ",".join(current),
+        "hourly": ",".join(hourly),
+        "daily": ",".join(daily),
+    }
+    return "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
+
+
+def load_forecast(place: dict, metric: bool, use_cache: bool) -> tuple[dict, float, bool]:
+    units = "metric-ms" if metric else "imperial"
+    key = f"fx-{place['latitude']:.2f}-{place['longitude']:.2f}-{units}"
+    try:
+        payload, age, offline = cached_json(
+            key, forecast_url(place["latitude"], place["longitude"], metric), use_cache
+        )
+    except ConnectionError as exc:
+        die(f"Couldn't reach the weather service ({exc}).")
+    if "current" not in payload or "daily" not in payload:
+        try:
+            (CACHE_DIR / f"{key}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        die("Weather service returned an unexpected response.")
+    return payload, age, offline
+
+
+def rule(width: int, theme: Theme) -> str:
+    length = max(24, min(width - 2, 72))
+    return "  " + theme.dim("─" * max(0, length - 2))
+
+
+def field(
+    label: str,
+    value: str,
+    theme: Theme,
+    value_code: str | None = None,
+    label_width: int = 14,
+    value_width: int | None = None,
+) -> str:
+    shown_label = theme.dim(pad(clip(label, label_width), label_width))
+    shown_value = clip(value, value_width) if value_width else value
+    if value_width:
+        shown_value = pad(shown_value, value_width)
+    if value_code:
+        shown_value = theme(value_code, shown_value)
+    return shown_label + "  " + shown_value
+
+
+def detail_lines(pairs: list[tuple[str, str, str | None]], width: int, theme: Theme) -> list[str]:
+    label_width = 14
+    value_width = 16
+    two_columns = width >= 72 and len(pairs) > 1
+    lines = []
+    if not two_columns:
+        room = max(8, width - label_width - 6)
+        for label, value, code in pairs:
+            lines.append("  " + field(label, value, theme, code, label_width, room))
+        return lines
+    for index in range(0, len(pairs), 2):
+        left = field(*pairs[index][:2], theme, pairs[index][2], label_width, value_width)
+        if index + 1 < len(pairs):
+            item = pairs[index + 1]
+            right = field(item[0], item[1], theme, item[2], label_width, value_width)
+            lines.append("  " + left + "    " + right)
+        else:
+            lines.append("  " + left)
+    return lines
+
+
+def paint_range(high: object, low: object, unit: str, width: int, theme: Theme) -> str:
+    hi = fmt_temp(high, unit)
+    lo = fmt_temp(low, unit)
+    gap = max(0, width - disp_width(f"{hi} / {lo}"))
+    hi_code = temp_code(high, unit)
+    lo_code = temp_code(low, unit)
+    hi_text = theme(hi_code, hi) if hi_code else hi
+    lo_text = theme(lo_code, lo) if lo_code else lo
+    return " " * gap + hi_text + theme.dim(" / ") + lo_text
+
+
+def condition_tail(icon: str, text: str, width: int, used: int, theme: Theme) -> str:
+    # Icons are drawn after the aligned numbers so a one-column width
+    # difference cannot shift the temperature columns.
+    remain = width - used - 2
+    if remain < 4:
+        return ""
+    icon_width = max(disp_width(icon), 1)
+    room = remain - icon_width - 2
+    if room < 3:
+        return "  " + icon
+    return "  " + icon + "  " + theme.dim(clip(text, room))
+
+
+ART_W = 20
+
+ART_COLOR = {
+    "clear": "38;5;221",
+    "night": "38;5;147",
+    "partly": "38;5;252",
+    "cloudy": "38;5;250",
+    "fog": "38;5;245",
+    "rain": "38;5;75",
+    "snow": "38;5;159",
+    "storm": "38;5;221",
+}
+
+
+def _panel(rows: list[str]) -> list[str]:
+    framed = [row[:ART_W].ljust(ART_W) for row in rows]
+    while len(framed) < 6:
+        framed.append(" " * ART_W)
+    return framed[:6]
+
+
+WEATHER_ART = {
+    "clear": _panel([
+        r"      \   /",
+        "       .-. ",
+        "    - (   ) -",
+        "       '-' ",
+        "      /   \\",
+    ]),
+    "night": _panel([
+        "         _",
+        "      .-' )",
+        "     (   /",
+        "      '-' ",
+    ]),
+    "partly": _panel([
+        r"     \  /",
+        '   _ /"".-.',
+        r"     \_(   ).",
+        "     /(___(__)",
+    ]),
+    "cloudy": _panel([
+        "      .--.",
+        "   .-(    ).",
+        "  (___.__)__)",
+    ]),
+    "fog": _panel([
+        "   _ - _ - _ -",
+        "    _ - _ - _ -",
+        "   _ - _ - _ -",
+        "    _ - _ - _ -",
+        "   _ - _ - _ -",
+    ]),
+    "rain": _panel([
+        "      .--.",
+        "   .-(    ).",
+        "  (___.__)__)",
+        "    '  '  '",
+        "   '  '  '",
+    ]),
+    "snow": _panel([
+        "      .--.",
+        "   .-(    ).",
+        "  (___.__)__)",
+        "    *  *  *",
+        "   *  *  *  *",
+    ]),
+    "storm": _panel([
+        "      .--.",
+        "   .-(    ).",
+        "  (___.__)__)",
+        "      \\",
+        "     /",
+        "    /",
+    ]),
+}
+
+
+def art_kind(code: object, is_day: object) -> str:
+    try:
+        number = int(code)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "cloudy"
+    if number in (0, 1):
+        return "night" if is_day == 0 else "clear"
+    if number == 2:
+        return "partly"
+    if number in (45, 48):
+        return "fog"
+    if number in (71, 73, 75, 77, 85, 86):
+        return "snow"
+    if number in (95, 96, 99):
+        return "storm"
+    if number in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+        return "rain"
+    return "cloudy"
+
+
+def hero_lines(current: dict, units: dict, theme: Theme, width: int) -> list[str]:
+    description, _icon = describe(current.get("weather_code"), current.get("is_day"))
+    kind = art_kind(current.get("weather_code"), current.get("is_day"))
+    art = WEATHER_ART[kind]
+    unit = units["temp"]
+    temperature = fmt_temp(current.get("temperature_2m"), unit, precise=True)
+    feels = fmt_temp(current.get("apparent_temperature"), unit, precise=True)
+    temp_style = temp_code(current.get("temperature_2m"), unit)
+    feels_style = temp_code(current.get("apparent_temperature"), unit)
+    painted = theme("1;" + temp_style, temperature) if temp_style else theme.bold(temperature)
+    side = width >= ART_W + 24
+    text_width = max(8, width - 2 - ART_W - 3) if side else max(8, width - 2)
+    summary = theme.dim(clip(description, text_width))
+    feels_line = theme.dim("feels like ") + (theme(feels_style, feels) if feels_style else feels)
+    if not side:
+        return [
+            "",
+            *("  " + theme(ART_COLOR[kind], row) for row in art),
+            "",
+            "  " + painted,
+            "  " + summary,
+            "  " + feels_line,
+        ]
+    details = ["", painted, summary, feels_line, "", ""]
+    lines = [""]
+    for row, detail in zip(art, details):
+        lines.append("  " + theme(ART_COLOR[kind], row) + "   " + detail)
+    return lines
+
+
+def hourly_lines(
+    forecast: dict, count: int, width: int, theme: Theme
+) -> list[str]:
+    hourly = forecast.get("hourly") or {}
+    times = hourly.get("time") or []
+    if not times:
+        return []
+    current = forecast["current"]["time"]
+    start = hour_index(times, current)
+    count = max(0, min(count, len(times) - start))
+    if count == 0:
+        return []
+    units = forecast["hourly_units"]
+    temp_unit = units.get("temperature_2m", "°")
+    show_feels = width >= 68
+    show_wind = width >= 56
+    header_cells: list[tuple[str, int | None, str, str | None]] = [
+        ("Time", 6, "left", "2"),
+        ("Temp", 6, "right", "2"),
+    ]
+    if show_feels:
+        header_cells.append(("Feels", 6, "right", "2"))
+    header_cells.append(("Chance", 6, "right", "2"))
+    if show_wind:
+        header_cells.append(("Wind", 12, "left", "2"))
+    lines = [
+        "",
+        "  " + theme("1;38;5;117", f"Next {count} hour" if count == 1 else f"Next {count} hours"),
+        "",
+        "  " + columns(header_cells, theme),
+    ]
+    for index in range(start, start + count):
+        temp_value = at(hourly.get("temperature_2m"), index)
+        feels_value = at(hourly.get("apparent_temperature"), index)
+        chance = at(hourly.get("precipitation_probability"), index)
+        description, icon = describe(
+            at(hourly.get("weather_code"), index),
+            at(hourly.get("is_day"), index),
+            short=True,
+        )
+        when = str(at(times, index) or "")
+        now = when[:13] == current[:13]
+        cells: list[tuple[str, int | None, str, str | None]] = [
+            (clock(when), 6, "left", "1;38;5;117" if now else "2"),
+            (fmt_temp(temp_value, temp_unit), 6, "right", temp_code(temp_value, temp_unit)),
+        ]
+        if show_feels:
+            cells.append((fmt_temp(feels_value, temp_unit), 6, "right", "2"))
+        cells.append((fmt_percent(chance), 6, "right", pop_code(chance)))
+        if show_wind:
+            cells.append((
+                fmt_speed(
+                    at(hourly.get("wind_speed_10m"), index),
+                    units.get("wind_speed_10m", ""),
+                    at(hourly.get("wind_direction_10m"), index),
+                    aligned=True,
+                ),
+                12,
+                "left",
+                None,
+            ))
+        body = "  " + columns(cells, theme)
+        lines.append(body + condition_tail(icon, description, width, disp_width(body), theme))
+    return lines
+
+
+def daily_lines(forecast: dict, count: int, metric: bool, width: int, theme: Theme) -> list[str]:
+    daily = forecast.get("daily") or {}
+    dates = daily.get("time") or []
+    if not dates:
+        return []
+    today = str(forecast["current"]["time"])[:10]
+    count = max(0, min(count, len(dates)))
+    units = forecast["daily_units"]
+    temp_unit = units.get("temperature_2m_max", "°")
+    precip_unit = units.get("precipitation_sum", "mm" if metric else "inch")
+    wind_unit = units.get("wind_speed_10m_max", "")
+    show_amount = width >= 50
+    show_wind = width >= 74
+    title = "Today" if count == 1 else f"{count}-day forecast"
+    header: list[tuple[str, int | None, str, str | None]] = [
+        ("Day", 9, "left", "2"),
+        ("High / low", 12, "right", "2"),
+        ("Chance", 6, "right", "2"),
+    ]
+    if show_amount:
+        header.append(("Precip", 12, "right", "2"))
+    if show_wind:
+        header.append(("Wind", 12, "left", "2"))
+    lines = [
+        "",
+        "  " + theme("1;38;5;117", title),
+        "",
+        "  " + columns(header, theme),
+    ]
+    for index in range(count):
+        date = str(dates[index])
+        label = day_label(date, today)
+        high = at(daily.get("temperature_2m_max"), index)
+        low = at(daily.get("temperature_2m_min"), index)
+        chance = at(daily.get("precipitation_probability_max"), index)
+        description, icon = describe(at(daily.get("weather_code"), index), 1, short=True)
+        cells: list[tuple[str, int | None, str, str | None]] = [
+            (label, 9, "left", "1" if label == "Today" else None),
+            (paint_range(high, low, temp_unit, 12, theme), None, "left", None),
+            (fmt_percent(chance), 6, "right", pop_code(chance)),
+        ]
+        if show_amount:
+            snow = fmt_snow(at(daily.get("snowfall_sum"), index), metric)
+            amount = f"{snow} snow" if snow else fmt_amount(at(daily.get("precipitation_sum"), index), precip_unit)
+            cells.append((amount, 12, "right", None))
+        if show_wind:
+            cells.append((
+                fmt_speed(
+                    at(daily.get("wind_speed_10m_max"), index),
+                    wind_unit,
+                    at(daily.get("wind_direction_10m_dominant"), index),
+                    aligned=True,
+                ),
+                12,
+                "left",
+                None,
+            ))
+        body = "  " + columns(cells, theme)
+        lines.append(body + condition_tail(icon, description, width, disp_width(body), theme))
+    return lines
+
+
+def render(place: dict, forecast: dict, metric: bool, hours: int, days: int, age: float, offline: bool, alternatives: list[str], theme: Theme, width: int) -> None:
+    current = forecast["current"]
+    units = {
+        "temp": forecast["current_units"].get("temperature_2m", "°C" if metric else "°F"),
+        "wind": forecast["current_units"].get("wind_speed_10m", "m/s" if metric else "mp/h"),
+        "precip": forecast["current_units"].get("precipitation", "mm" if metric else "inch"),
+    }
+    hourly = forecast.get("hourly") or {}
+    daily = forecast.get("daily") or {}
+    now_index = hour_index(hourly.get("time") or [], current["time"])
+    chance_now = at(hourly.get("precipitation_probability"), now_index)
+    uv_now = at(hourly.get("uv_index"), now_index)
+    uv_today = at(daily.get("uv_index_max"), 0)
+    snow_now = fmt_snow(current.get("snowfall"), metric)
+    if snow_now:
+        precip_now = f"{snow_now} snow"
+    else:
+        precip_now = fmt_amount(current.get("precipitation"), units["precip"])
+
+    when = current.get("time") or ""
+    try:
+        moment = datetime.strptime(when, "%Y-%m-%dT%H:%M")
+        when_text = f"{moment.strftime('%A, %B')} {moment.day} · {moment.strftime('%H:%M')}"
+    except ValueError:
+        when_text = when.replace("T", " ")
+    zone = clean(forecast.get("timezone_abbreviation"))
+    if zone:
+        when_text += f" {zone}"
+    elevation = fmt_elevation(forecast.get("elevation"), metric)
+    if elevation:
+        when_text += f" · {elevation}"
+
+    pairs = [
+        ("Humidity", fmt_percent(current.get("relative_humidity_2m")), None),
+        ("Wind", fmt_speed(current.get("wind_speed_10m"), units["wind"], current.get("wind_direction_10m")), None),
+        ("Pressure", fmt_pressure(current.get("pressure_msl"), metric), None),
+        ("Gusts", fmt_speed(current.get("wind_gusts_10m"), units["wind"]), None),
+        ("Clouds", fmt_percent(current.get("cloud_cover")), None),
+        ("Visibility", fmt_visibility(current.get("visibility"), metric), None),
+        ("Precip now", precip_now, None),
+        ("Precip chance", fmt_percent(chance_now), pop_code(chance_now)),
+        ("UV index", fmt_uv(uv_now), uv_code(uv_now)),
+        ("UV today", fmt_uv(uv_today), uv_code(uv_today)),
+        ("Sunrise", clock(at(daily.get("sunrise"), 0)), None),
+        ("Sunset", clock(at(daily.get("sunset"), 0)), None),
+    ]
+
+    scale = units["temp"]
+    if offline:
+        status = f"offline · cached {fmt_age(age)}"
+        status_code = "38;5;214"
+    elif age < 15:
+        status = "updated just now"
+        status_code = "2"
+    else:
+        status = f"updated {fmt_age(age)}"
+        status_code = "2"
+
+    lines = [
+        "",
+        "  " + theme.bold(clip(place["label"], width - 2)),
+        "  " + theme.dim(clip(when_text, width - 2)),
+        rule(width, theme),
+    ]
+    lines.extend(hero_lines(current, units, theme, width))
+    lines.append("")
+    lines.extend(detail_lines(pairs, width, theme))
+    lines.append(rule(width, theme))
+    lines.extend(hourly_lines(forecast, hours, width, theme))
+    lines.append(rule(width, theme))
+    lines.extend(daily_lines(forecast, days, metric, width, theme))
+    lines.append("")
+    lines.append("  " + theme(status_code, f"Open-Meteo · {scale} · {status}"))
+    if alternatives:
+        lines.append("  " + theme.dim(clip("Also: " + " · ".join(alternatives), width - 2)))
+    lines.append("")
+    print("\n".join(lines))
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="weather",
+        description="Show a detailed weather forecast in the terminal.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  weather                     Siauliai, Lithuania\n"
+            "  weather Vilnius\n"
+            "  weather New York\n"
+            "  weather --imperial London\n"
+            "  weather 55.93,23.32\n"
+            "\n"
+            "Forecasts are cached for 10 minutes."
+        ),
+    )
+    parser.add_argument(
+        "place",
+        nargs="*",
+        help="city name, or latitude,longitude (default: Siauliai, Lithuania)",
+    )
+    units = parser.add_mutually_exclusive_group()
+    units.add_argument("-m", "--metric", action="store_true", help="Celsius, m/s, and mm (default)")
+    units.add_argument("-i", "--imperial", action="store_true", help="Fahrenheit, mph, and inches")
+    parser.add_argument("--hours", type=int, default=12, help="upcoming hours to show (1-24, default 12)")
+    parser.add_argument("--days", type=int, default=7, help="forecast days to show (1-7, default 7)")
+    parser.add_argument("--no-cache", action="store_true", help="ignore the 10-minute cache")
+    args = parser.parse_args(argv)
+    if not 1 <= args.hours <= 24:
+        die("--hours must be between 1 and 24.")
+    if not 1 <= args.days <= 7:
+        die("--days must be between 1 and 7.")
+    return args
+
+
+def main(argv: list[str] | None = None) -> None:
+    configure_stdio()
+    args = parse_args(argv)
+    query = " ".join(args.place).strip()
+    metric = not args.imperial
+    use_cache = not args.no_cache
+    place, alternatives = resolve_place(query, use_cache)
+    forecast, age, offline = load_forecast(place, metric, use_cache)
+    render(
+        place,
+        forecast,
+        metric,
+        args.hours,
+        args.days,
+        age,
+        offline,
+        alternatives,
+        Theme(color_enabled()),
+        term_width(),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        raise SystemExit(130) from None
+    except BrokenPipeError:
+        raise SystemExit(0) from None
